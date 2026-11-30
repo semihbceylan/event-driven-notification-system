@@ -61,11 +61,17 @@ type Client struct {
 }
 
 func NewClient(url string, timeout time.Duration) *Client {
+	// The default transport keeps only 2 idle connections per host. With up
+	// to MAX_IN_FLIGHT_PER_CHANNEL sends per channel in progress, almost
+	// every request would open a new TCP (and TLS) connection.
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 1024
+	t.MaxIdleConnsPerHost = 1024
 	return &Client{url: url, http: &http.Client{
 		Timeout: timeout,
 		// A client span per provider call, and a traceparent header so a
 		// provider that supports tracing can join the trace.
-		Transport: otelhttp.NewTransport(http.DefaultTransport),
+		Transport: otelhttp.NewTransport(t),
 	}}
 }
 
