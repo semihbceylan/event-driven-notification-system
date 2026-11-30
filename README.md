@@ -261,6 +261,28 @@ The required throughput is well within what this handles: 100 msg/s × 3 channel
 claims per second. For much higher volumes the queue can also run on Kafka, behind the same `Queue`
 interface (below).
 
+### Waking workers (LISTEN/NOTIFY)
+
+An idle worker would otherwise find new work only at its next poll (`POLL_INTERVAL`, 200ms). Instead,
+triggers on `notifications` send a Postgres `NOTIFY` whenever a row becomes due: on create, batch
+create, manual retry, release and reaper requeue. The payload is the channel, and each worker keeps one
+connection that `LISTEN`s and wakes only that channel's dispatcher (with Kafka, it wakes the relay).
+
+- **Triggers, not API code**, so every path that makes a row due is covered and the API does not need
+  to know about workers. `NOTIFY` is delivered at commit, so a woken worker always sees the row.
+- **Polling stays as the fallback.** A `NOTIFY` sent while a worker is disconnected is lost, so after
+  every (re)connect the worker wakes all channels once. Scheduled sends and retry backoff become due
+  without a write, so they are still found by polling.
+- **Cheap when busy:** Postgres folds identical notifications within a transaction (a batch of 1000 SMS
+  sends one), and wakes that arrive while a dispatcher is busy fold into one extra claim.
+- **Costs:** one extra connection per worker (and `LISTEN` does not work through a transaction-mode
+  pooler such as PgBouncer), and `NOTIFY` serialises commits that send one. In the benchmark the burst
+  drained ~10% slower on average with it on, within run-to-run noise. `LISTEN_NOTIFY=false` turns
+  the wake-up off; the triggers stay, and a `NOTIFY` nobody listens to is dropped.
+
+Result: at a steady 500/s the median latency fell from 131ms to 23ms at the same idle database load,
+matching a 10ms poll without its 17× idle cost (see the benchmark below).
+
 ### Kafka queue
 
 `QUEUE_BACKEND=kafka` (`make up-kafka`) moves the queue to Kafka. The worker code does not change:
@@ -297,26 +319,30 @@ enough; Kafka is the path for much higher volumes, and it matches what Insider r
 channel, mock provider at 5ms) so the queue is measured, not the rate limit. Load goes through the API;
 latency is `sent_at − created_at` per notification, read from Postgres.
 
-| Scenario | Queue | Sends/s | p50 | p99 | DB transactions/s |
+Variants: Postgres polling only (200ms), polling every 10ms, the default (200ms poll, woken by
+`NOTIFY`), and Kafka (relay woken by `NOTIFY`).
+
+| Scenario | Measure | Poll 200ms | Poll 10ms | Postgres + NOTIFY | Kafka |
 |---|---|---|---|---|---|
-| Idle | Postgres, 200ms poll / 10ms poll / Kafka | – | – | – | **20 / 316 / 21** |
-| Burst of 10,000 | Postgres 200ms / 10ms / Kafka | 2562 / 2347 / 2779 | 1954 / 2161 / 1706 ms | 3411 / 3732 / 3327 ms | ~4300–5300 |
-| Steady 500/s | Postgres 200ms / 10ms / Kafka | ~500 | 128 / **25** / 52 ms | 256 / 656 / **86** ms | 1128 / 1488 / 1127 |
-| Steady 2000/s | Postgres 200ms / 10ms / Kafka | ~2000 | 149 / 52 / 81 ms | 423 / 501 / **317** ms | 3913 / 4320 / 3902 |
+| Idle | DB transactions/s | 21 | **343** | 20 | 21 |
+| Burst of 10,000 | sends/s | 2652 | 2462 | 2179 | 2727 |
+| Steady 500/s | p50 / p99 | 131 / 264 ms | 25 / 49 ms | **23 / 55 ms** | 28 / 57 ms |
+| Steady 2000/s | p50 / p99 | 92 / 2041 ms | 53 / 198 ms | 60 / 664 ms | 59 / 610 ms |
 
 One run each on a laptop (Docker, 10 CPUs, 8 GB), one channel, one worker; nothing failed or was lost.
+Tails (p99) vary a lot between runs: the 200ms poll's p99 at 2000/s was 423ms in an earlier run. Over
+four burst runs, polling averaged ~2560 sends/s (2241–2843) and `NOTIFY` ~2300 (2179–2555).
 
-- **Throughput is the same** (~2300–2800/s on one channel and one worker): at these rates the queue
-  technology is not the bottleneck.
-- **Latency is mostly the poll interval.** The Postgres queue's ~130ms median is its 200ms idle sleep. At
-  10ms it has the lowest median, but 16× the idle database load and a worse tail.
-- **Kafka gives low latency without polling cost**: push-based, so a low median at the slow poll's idle
-  load, and the best p99.
+- **Throughput is the same** (~2200–2800/s on one channel and one worker): the dispatcher claims one
+  row at a time, and that, not the queue technology, is the limit (see Limitations).
+- **Latency was mostly the poll interval.** Waking on `NOTIFY` removes it: Postgres gets a 10ms poll's
+  latency at the 200ms poll's idle load.
+- **With `NOTIFY`, Kafka has no latency edge** at these rates; both are woken the moment work arrives.
 - **Kafka does not reduce database work per send here** (~2 transactions per send in every variant),
   because Postgres stays the source of truth: every message is still claimed and recorded there.
 
-At the assessment's 300/s, Postgres alone is the right choice. Kafka pays off when consistently low
-latency and burst buffering matter, and when a team already runs it.
+At the assessment's 300/s, Postgres alone is the right choice. Kafka pays off for burst buffering and
+scaling workers by partitions, and when a team already runs it.
 
 The benchmark also found a bug the tests had missed: a consumer could claim a message while the relay's
 transaction was still open, skip the row, and lose the message (fixed; regression test in
@@ -566,7 +592,8 @@ All settings are environment variables; docker compose passes the main ones thro
 | `BREAKER_THRESHOLD` | `5` | Consecutive temporary failures that open the breaker |
 | `BREAKER_COOLDOWN` / `BREAKER_MAX_COOLDOWN` | `5s` / `1m` | First and maximum open period |
 | `LOCK_TIMEOUT` | `2m` | How long a claim is reserved before the reaper may requeue it |
-| `POLL_INTERVAL` | `200ms` | Idle sender sleep when the queue is empty |
+| `POLL_INTERVAL` | `200ms` | Idle sender sleep when the queue is empty and no `NOTIFY` arrives |
+| `LISTEN_NOTIFY` | `true` | Wake idle workers on Postgres `NOTIFY` instead of waiting for the poll |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (compose: Jaeger) | Where to send traces; tracing is off when unset |
 | `QUEUE_BACKEND` | `postgres` | `postgres` or `kafka` |
@@ -644,7 +671,8 @@ deploy/prometheus/   Prometheus scrape config
 
 - **At-least-once delivery:** a crash at the wrong moment can send a duplicate (see above).
 - **Circuit breakers are per process**, not shared through Redis.
-- **Workers poll** the queue (200 ms when idle). Postgres `LISTEN/NOTIFY` could wake them instantly.
+- **Scheduled sends and retries are found by polling** (200 ms). `NOTIFY` only covers writes that make
+  a row due at once; sleeping until the next `next_attempt_at` would cover the rest.
 - **One claim per query.** A dispatcher claims one row at a time (a few ms each), which is plenty for
   100/s but would cap a much higher rate limit at a few hundred per second per process. Claiming in
   batches (`LIMIT n`) would lift that.

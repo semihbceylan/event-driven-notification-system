@@ -14,22 +14,25 @@ export OTEL_EXPORTER_OTLP_ENDPOINT= # tracing off
 
 all="-f docker-compose.yml -f docker-compose.kafka.yml"
 trap 'docker compose $all down -v --remove-orphans >/dev/null 2>&1 || true' EXIT
-# Variants: the Postgres queue with its default 200ms idle poll, the same
-# with a 10ms poll (Kafka's setting, for a like-for-like latency comparison),
-# and the Kafka queue.
-for variant in ${VARIANTS:-postgres postgres-10ms kafka}; do
+# Variants: the Postgres queue polling only (200ms, no LISTEN/NOTIFY), the
+# same with a 10ms poll, the default (200ms poll, woken by NOTIFY), and the
+# Kafka queue (its relay woken by NOTIFY).
+variants=${VARIANTS:-postgres-poll postgres-10ms postgres kafka}
+for variant in $variants; do
   files="-f docker-compose.yml"
+  listen=true
   case $variant in
+    postgres-poll) poll=200ms; listen=false ;;
+    postgres-10ms) poll=10ms; listen=false ;;
     postgres)      poll=200ms ;;
-    postgres-10ms) poll=10ms ;;
     kafka)         poll=10ms; files="$all" ;;
   esac
   echo "== $variant: fresh stack"
   docker compose $all down -v --remove-orphans >/dev/null 2>&1 || true
   # Only what the pipeline needs; the dashboard, Jaeger and Prometheus would add noise.
-  POLL_INTERVAL=$poll docker compose $files up -d --build --wait postgres redis mockprovider api worker >/dev/null
+  POLL_INTERVAL=$poll LISTEN_NOTIFY=$listen docker compose $files up -d --build --wait postgres redis mockprovider api worker >/dev/null
   go run ./cmd/bench -label "$variant" -out "results/$variant.json" "$@"
 done
 docker compose $all down -v --remove-orphans >/dev/null 2>&1 || true
 
-go run ./cmd/bench -compare results/postgres.json results/postgres-10ms.json results/kafka.json | tee results/comparison.md
+go run ./cmd/bench -compare $(for v in $variants; do echo "results/$v.json"; done) | tee results/comparison.md

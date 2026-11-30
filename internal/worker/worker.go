@@ -82,7 +82,7 @@ type Config struct {
 	// value means strict priority.
 	PriorityWeights [3]int
 	// PollInterval is how long the dispatcher sleeps when the queue is empty
-	// or the channel's breaker is open.
+	// or the channel's breaker is open, unless Wake is called sooner.
 	PollInterval time.Duration
 	// LockTimeout is how long a claimed notification stays reserved. It must
 	// be longer than a rate-limit wait plus a provider call.
@@ -103,6 +103,7 @@ type Worker struct {
 	metrics  *metrics.Worker
 	breakers map[notification.Channel]*breaker.Breaker
 	slots    map[notification.Channel]*prioritySlots
+	wake     map[notification.Channel]chan struct{}
 	events   EventPublisher
 
 	now  func() time.Time
@@ -119,10 +120,12 @@ func New(cfg Config, q Queue, s Sender, l Limiter, m *metrics.Worker, logger *sl
 		cfg: cfg, queue: q, sender: s, limiter: l, metrics: m, logger: logger,
 		breakers: make(map[notification.Channel]*breaker.Breaker),
 		slots:    make(map[notification.Channel]*prioritySlots),
+		wake:     make(map[notification.Channel]chan struct{}),
 		now:      time.Now, rand: rand.Float64,
 	}
 	for _, ch := range cfg.Channels {
 		w.slots[ch] = &prioritySlots{weights: cfg.PriorityWeights}
+		w.wake[ch] = make(chan struct{}, 1)
 		b := breaker.New(cfg.Breaker)
 		b.OnStateChange(func(from, to breaker.State) {
 			m.BreakerState(string(ch), int(to))
@@ -136,6 +139,17 @@ func New(cfg Config, q Queue, s Sender, l Limiter, m *metrics.Worker, logger *sl
 		w.breakers[ch] = b
 	}
 	return w
+}
+
+// Wake ends the channel's idle wait early, e.g. when Postgres announces that
+// a notification became due (notification.Listen). It never blocks: wakes
+// that arrive while the dispatcher is busy fold into one, so a burst of
+// them costs at most one extra claim.
+func (w *Worker) Wake(ch notification.Channel) {
+	select {
+	case w.wake[ch] <- struct{}{}:
+	default:
+	}
 }
 
 // SetEventPublisher enables live status events.
@@ -201,7 +215,7 @@ func (w *Worker) dispatch(ctx context.Context, ch notification.Channel) {
 				w.logger.Error("processing failed", "channel", ch, "error", err)
 				sleep(ctx, time.Second) // e.g. database down: do not spin
 			case !worked:
-				sleep(ctx, w.cfg.PollInterval)
+				w.idle(ctx, ch)
 			}
 			continue
 		}
@@ -483,6 +497,17 @@ func dueAt(n notification.Notification) time.Time {
 		return *n.ScheduledAt
 	}
 	return n.CreatedAt
+}
+
+// idle waits for the poll interval, or less if the channel is woken.
+func (w *Worker) idle(ctx context.Context, ch notification.Channel) {
+	t := time.NewTimer(w.cfg.PollInterval)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	case <-w.wake[ch]:
+	}
 }
 
 func sleep(ctx context.Context, d time.Duration) {
