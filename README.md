@@ -291,6 +291,37 @@ it costs: another system to run, a relay hop (up to `RELAY_INTERVAL`, 50ms, plus
 duplicate or stale messages that must be filtered. At the assessment's 300 sends/s, Postgres alone is
 enough; Kafka is the path for much higher volumes, and it matches what Insider runs (Kafka and Kinesis).
 
+### Benchmark: Postgres vs Kafka
+
+`make bench` runs `cmd/bench` on a fresh stack for each variant, with the limits raised (5000/s per
+channel, mock provider at 5ms) so the queue is measured, not the rate limit. Load goes through the API;
+latency is `sent_at − created_at` per notification, read from Postgres.
+
+| Scenario | Queue | Sends/s | p50 | p99 | DB transactions/s |
+|---|---|---|---|---|---|
+| Idle | Postgres, 200ms poll / 10ms poll / Kafka | – | – | – | **20 / 316 / 21** |
+| Burst of 10,000 | Postgres 200ms / 10ms / Kafka | 2562 / 2347 / 2779 | 1954 / 2161 / 1706 ms | 3411 / 3732 / 3327 ms | ~4300–5300 |
+| Steady 500/s | Postgres 200ms / 10ms / Kafka | ~500 | 128 / **25** / 52 ms | 256 / 656 / **86** ms | 1128 / 1488 / 1127 |
+| Steady 2000/s | Postgres 200ms / 10ms / Kafka | ~2000 | 149 / 52 / 81 ms | 423 / 501 / **317** ms | 3913 / 4320 / 3902 |
+
+One run each on a laptop (Docker, 10 CPUs, 8 GB), one channel, one worker; nothing failed or was lost.
+
+- **Throughput is the same** (~2300–2800/s on one channel and one worker): at these rates the queue
+  technology is not the bottleneck.
+- **Latency is mostly the poll interval.** The Postgres queue's ~130ms median is its 200ms idle sleep. At
+  10ms it has the lowest median, but 16× the idle database load and a worse tail.
+- **Kafka gives low latency without polling cost**: push-based, so a low median at the slow poll's idle
+  load, and the best p99.
+- **Kafka does not reduce database work per send here** (~2 transactions per send in every variant),
+  because Postgres stays the source of truth: every message is still claimed and recorded there.
+
+At the assessment's 300/s, Postgres alone is the right choice. Kafka pays off when consistently low
+latency and burst buffering matter, and when a team already runs it.
+
+The benchmark also found a bug the tests had missed: a consumer could claim a message while the relay's
+transaction was still open, skip the row, and lose the message (fixed; regression test in
+`internal/notification/outbox_test.go`).
+
 ### Delivery and retries
 
 | Provider result | Retry? | Why |
