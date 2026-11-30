@@ -81,6 +81,14 @@ func (s *Store) PublishDue(ctx context.Context, limit int, publish func([]DueRef
 // sent. ok is false for a message that no longer applies: the notification
 // was cancelled, already claimed (a duplicate message), or put back to wait
 // for a retry (a stale message; it is published again when due).
+//
+// It deliberately does not require enqueued_at. The relay publishes before
+// it commits, so a fast consumer can see the row with enqueued_at still
+// NULL. Under READ COMMITTED an UPDATE only waits for a locked row if the
+// row matches in the version it sees, so that condition made the claim
+// skip the row instead of waiting, and the message was lost. Pending and
+// due is the right test: the claim then waits for the relay's lock and
+// claims once it commits.
 func (s *Store) ClaimByID(ctx context.Context, id uuid.UUID, lockFor time.Duration) (n Notification, ok bool, err error) {
 	n, err = scanNotification(s.pool.QueryRow(ctx, `
 		UPDATE notifications
@@ -88,7 +96,7 @@ func (s *Store) ClaimByID(ctx context.Context, id uuid.UUID, lockFor time.Durati
 		    attempts = attempts + 1,
 		    locked_until = now() + make_interval(secs => $2),
 		    updated_at = now()
-		WHERE id = $1 AND status = 'pending' AND enqueued_at IS NOT NULL AND next_attempt_at <= now()
+		WHERE id = $1 AND status = 'pending' AND next_attempt_at <= now()
 		RETURNING `+columns, id, lockFor.Seconds()))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Notification{}, false, nil
