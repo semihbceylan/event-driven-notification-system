@@ -392,11 +392,23 @@ queues are consumed in a message broker, so the design carries over if the queue
 | Channel | Recipient | Content limit |
 |---|---|---|
 | SMS | E.164 phone number (`+905551234567`) | 1600 characters (10 × 160-character segments) |
-| Email | A bare address (no `Name <…>`) | 20,000 characters |
+| Email | A bare address (no `Name <…>`), ≤254 characters | 20,000 characters |
 | Push | A device token, ≤512 characters, no spaces | 1000 characters (APNs/FCM payloads are capped at 4 KB) |
 
 Limits count characters, not bytes, so Turkish text is not penalised. Unknown JSON fields are rejected,
 so a typo like `reciptient` fails loudly. Errors list every invalid field at once.
+
+**Body size limits** are derived from these limits, so every valid request fits however the client encodes
+its text. The worst case is JSON that escapes every character, as Python's `json` module does by default:
+an emoji, one character to the limits above, becomes 12 bytes.
+
+| Endpoint | Limit | Largest valid request |
+|---|---|---|
+| Single create, templates | 1 MB | ~0.25 MB: a 20,000-character email, fully escaped |
+| Batch | 25 MB | ~21 MB: 1000 SMS at 1600 characters, fully escaped; 1000 maximum-length plain-text emails are ~19 MB |
+
+Batches of long emails in escaped or non-Latin text can go over 25 MB; the `413` response says to split
+them. A higher limit would let one request hold hundreds of megabytes of memory while it is parsed.
 
 ### Templates
 

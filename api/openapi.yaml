@@ -131,6 +131,11 @@ paths:
         Valid batches are stored in one transaction. Each item may carry its
         own `idempotency_key`; replayed items keep the `batch_id` of the
         request that first created them.
+
+        The body may be up to 25 MB. Any batch of 1000 SMS or push
+        notifications fits, even with every character JSON-escaped; so do
+        1000 maximum-length emails in plain text. Batches of long emails in
+        escaped or non-Latin text may need to be split.
       operationId: createBatch
       parameters:
         - $ref: "#/components/parameters/CorrelationID"
@@ -540,7 +545,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     TooLarge:
-      description: Body over 10 MB (`body_too_large`).
+      description: Body over the size limit (`body_too_large`) of 1 MB, or 25 MB for `POST /v1/notifications/batch`.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }

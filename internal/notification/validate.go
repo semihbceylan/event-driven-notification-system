@@ -18,8 +18,12 @@ const (
 	MaxSMSLength = 1600
 	// Push payloads are capped at 4 KB by APNs/FCM, including metadata.
 	MaxPushLength = 1000
-	// Generous, but keeps a 1000-item batch request at a sane size.
+	// Generous; 1000 such emails in plain text are about 19 MB, under the
+	// 25 MB batch body limit.
 	MaxEmailLength = 20000
+	// RFC 5321 caps an address at 254 octets. Counted in characters, like
+	// every other limit here.
+	MaxEmailAddressLength = 254
 
 	MaxPushTokenLength      = 512
 	MaxIdempotencyKeyLength = 255
@@ -89,8 +93,9 @@ func (in CreateInput) Validate(prefix string, now time.Time) []FieldError {
 			}
 		case ChannelEmail:
 			// ParseAddress also accepts `Name <a@b.com>`; we only want the bare address.
-			addr, err := mail.ParseAddress(in.Recipient)
-			if err != nil || addr.Address != in.Recipient {
+			if utf8.RuneCountInString(in.Recipient) > MaxEmailAddressLength {
+				add("recipient", fmt.Sprintf("must be an email address of at most %d characters", MaxEmailAddressLength))
+			} else if addr, err := mail.ParseAddress(in.Recipient); err != nil || addr.Address != in.Recipient {
 				add("recipient", "must be a valid email address")
 			}
 		case ChannelPush:
