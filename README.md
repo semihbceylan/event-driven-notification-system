@@ -91,7 +91,7 @@ A Vue 3 + TypeScript app (`web/`), served by nginx at http://localhost:3000:
 - **Live feed** over WebSocket (`GET /v1/ws`): rows change from pending → processing → sent as the
   worker delivers them, with cancel and retry buttons.
 - **Send form** with optional scheduling, and **Burst 100/1000** buttons that send a batch on the selected
-  channel with mixed priorities, to show priority ordering and rate limiting.
+  channel with mixed priorities, to show the priority shares and rate limiting.
 - **`retrying` status** for a pending notification whose last attempt failed, so a temporary error is not
   mistaken for a failure.
 - **Delivery provider selector**: shows which provider is actually receiving messages and switches
@@ -248,7 +248,8 @@ The `notifications` table is both the record of every notification and the work 
 rows with `SELECT … FOR UPDATE SKIP LOCKED`, so many workers can pull from it at once without taking
 the same row. This gives several features with little code:
 
-- **Priority:** `ORDER BY priority, next_attempt_at` (high first, then oldest), served by a partial index.
+- **Priority:** claims filter or order by `priority`, then oldest first, served by a partial index (see
+  [Priority](#priority)).
 - **Scheduled sends and retry backoff:** a row is only picked up when `next_attempt_at <= now()`.
 - **Cancellation:** `UPDATE … WHERE status = 'pending'` is atomic, so cancel and claim cannot both win.
 - **No dual-write problem:** saving a notification and enqueueing it are the same insert, so a crash
@@ -353,6 +354,29 @@ Why one dispatcher rather than simply more senders:
 
 The breaker still sends exactly one probe when half-open: the dispatcher takes the probe, and the send
 goroutine reports its result (tested in `TestDispatchSendsOneProbeWhileHalfOpen`).
+
+### Priority
+
+Priorities share a busy channel **by weight** instead of strictly: when high, normal and low all have
+messages waiting, they get 70%, 20% and 10% of the sends (`PRIORITY_WEIGHTS`, default `70,20,10`).
+Strict priority would let a steady stream of high-priority messages hold back low priority forever.
+
+- **Unused share is never wasted.** A priority with nothing waiting gives its turns to the others, in
+  priority order. If only high is queued it gets all 100/s; a flash sale with a newsletter backlog runs
+  at 90/s high and 10/s low.
+- **Turns are interleaved.** The dispatcher picks each claim's priority by smooth weighted round-robin
+  (as nginx does for upstreams): `H H N H H L H H N H`, not seven highs and then a gap.
+- **Cheap claims.** On high's turn the claim is the same strict query as before. On normal's or low's turn
+  it first claims from that priority only, and falls back to the strict query if that priority has nothing
+  due. That is one query on 7 turns in 10 and at most two otherwise, all index scans.
+- `PRIORITY_WEIGHTS=100,0,0` restores strict priority. High must keep a share above 0, or normal and low
+  traffic could starve it.
+
+Why not **aging** (moving waiting messages up a level over time)? It needs a migration and periodic
+updates over the whole backlog, and under sustained overload everything ages into high, so priority
+stops meaning anything exactly when it matters. Weighted shares give every priority a guaranteed rate
+(low gets at least 10/s at 100/s) and need no extra writes. They are also how separate per-priority
+queues are consumed in a message broker, so the design carries over if the queue moves to one.
 
 ### Idempotency
 
@@ -461,6 +485,7 @@ All settings are environment variables; docker compose passes the main ones thro
 | `PROVIDER_TIMEOUT` | `5s` | Per provider request |
 | `RATE_LIMIT_PER_SECOND` | `100` | Per channel, across all workers |
 | `MAX_IN_FLIGHT_PER_CHANNEL` | `200` | Most sends one channel may have in progress at once, per worker process |
+| `PRIORITY_WEIGHTS` | `70,20,10` | Shares of high, normal and low on a busy channel; `100,0,0` is strict priority |
 | `MAX_ATTEMPTS` | `5` | Delivery attempts before `failed` |
 | `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | `2s` / `10m` | Backoff range |
 | `BREAKER_THRESHOLD` | `5` | Consecutive temporary failures that open the breaker |
@@ -487,8 +512,8 @@ simulated provider outage pauses delivery without failing any message.
 
 | Layer | What is covered |
 |---|---|
-| Unit | Validation rules, backoff, circuit breaker states, provider error classification, worker decisions (sent/retry/fail, breaker stops claims, shutdown releases work), dispatcher (rate limit reached at any provider latency, in-flight cap, shutdown waits for sends, one probe while half-open), HTTP handlers |
-| Integration (real Postgres and Redis) | Idempotency under 20 concurrent duplicates; 10 workers never claim the same row; priority order; fencing against stale workers; reaper; pagination and filters; metrics queries; limiter never exceeds its limit across 8 concurrent callers |
+| Unit | Validation rules, backoff, circuit breaker states, provider error classification, worker decisions (sent/retry/fail, breaker stops claims, shutdown releases work), dispatcher (rate limit reached at any provider latency, in-flight cap, shutdown waits for sends, one probe while half-open), weighted priority shares (70/20/10 split, unused share passed on, strict with `100,0,0`), HTTP handlers |
+| Integration (real Postgres and Redis) | Idempotency under 20 concurrent duplicates; 10 workers never claim the same row; priority order; single-priority claims; fencing against stale workers; reaper; pagination and filters; metrics queries; limiter never exceeds its limit across 8 concurrent callers |
 | Contract | Every route is in `openapi.yaml` and vice versa; every `$ref` resolves |
 | WebSocket | Real connection through the middleware: events are delivered, filtered by batch, and clients are cleaned up on disconnect; slow clients are dropped |
 | Dashboard | Merging live events: out-of-order events are ignored, errors are kept while retrying and cleared once sent |
@@ -536,8 +561,6 @@ deploy/prometheus/   Prometheus scrape config
 
 ## Limitations and next steps
 
-- **Strict priority can starve low priority** if high-priority traffic never stops. Aging (raising a
-  message's priority the longer it waits) would fix this.
 - **At-least-once delivery:** a crash at the wrong moment can send a duplicate (see above).
 - **Circuit breakers are per process**, not shared through Redis.
 - **Workers poll** the queue (200 ms when idle). Postgres `LISTEN/NOTIFY` could wake them instantly.
