@@ -49,6 +49,15 @@ type Config struct {
 	BreakerCooldown    time.Duration
 	BreakerMaxCooldown time.Duration
 
+	// QueueBackend is "postgres" (the notifications table is the queue) or
+	// "kafka" (a relay publishes due rows to Kafka; see internal/kafkaqueue).
+	QueueBackend    string
+	KafkaBrokers    []string
+	KafkaPartitions int
+	KafkaPrefetch   int
+	RelayBatchSize  int
+	RelayInterval   time.Duration
+
 	// WorkerHTTPAddr is where the worker serves /healthz, /readyz and /metrics.
 	WorkerHTTPAddr string
 
@@ -73,6 +82,16 @@ func Load() (Config, error) {
 		}
 	}
 
+	cfg.QueueBackend = getEnv("QUEUE_BACKEND", "postgres")
+	if cfg.QueueBackend != "postgres" && cfg.QueueBackend != "kafka" {
+		return Config{}, fmt.Errorf("config: QUEUE_BACKEND must be postgres or kafka, got %q", cfg.QueueBackend)
+	}
+	for _, b := range strings.Split(getEnv("KAFKA_BROKERS", "localhost:9092"), ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			cfg.KafkaBrokers = append(cfg.KafkaBrokers, b)
+		}
+	}
+
 	var err error
 	if cfg.Providers, err = provider.ParseTargets(getEnv("PROVIDERS", "mock=http://localhost:8090/send")); err != nil {
 		return Config{}, fmt.Errorf("config: PROVIDERS: %w", err)
@@ -90,6 +109,15 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.PriorityWeights, err = ParsePriorityWeights(getEnv("PRIORITY_WEIGHTS", "70,20,10")); err != nil {
+		return Config{}, err
+	}
+	if cfg.KafkaPartitions, err = getInt("KAFKA_PARTITIONS", 6); err != nil {
+		return Config{}, err
+	}
+	if cfg.KafkaPrefetch, err = getInt("KAFKA_PREFETCH", 100); err != nil {
+		return Config{}, err
+	}
+	if cfg.RelayBatchSize, err = getInt("RELAY_BATCH_SIZE", 500); err != nil {
 		return Config{}, err
 	}
 	if cfg.MaxAttempts, err = getInt("MAX_ATTEMPTS", 5); err != nil {
@@ -110,6 +138,7 @@ func Load() (Config, error) {
 		{"REAP_INTERVAL", &cfg.ReapInterval, 30 * time.Second},
 		{"BREAKER_COOLDOWN", &cfg.BreakerCooldown, 5 * time.Second},
 		{"BREAKER_MAX_COOLDOWN", &cfg.BreakerMaxCooldown, time.Minute},
+		{"RELAY_INTERVAL", &cfg.RelayInterval, 50 * time.Millisecond},
 	}
 	for _, d := range durations {
 		if *d.dst, err = getDuration(d.key, d.fallback); err != nil {
