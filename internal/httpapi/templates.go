@@ -28,7 +28,7 @@ type TemplateHandler struct {
 func (h TemplateHandler) Put(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	var in notification.TemplateInput
-	if !decodeJSON(w, r, &in) {
+	if !decodeJSON(w, r, &in, singleBodyLimit) {
 		return
 	}
 	if errs := notification.ValidateTemplate(name, in); len(errs) > 0 {

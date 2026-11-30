@@ -20,13 +20,33 @@ import (
 
 const (
 	IdempotencyKeyHeader = "Idempotency-Key"
-	// A full batch of 1000 maximum-length emails would be larger than this,
-	// but realistic batches are far smaller. This protects the server from
-	// huge bodies.
-	maxBodyBytes     = 10 << 20
-	defaultPageLimit = 50
-	maxPageLimit     = 200
+	defaultPageLimit     = 50
+	maxPageLimit         = 200
 )
+
+// Body size limits, per endpoint. Each one fits every valid request however
+// the client encodes its text. The worst case is JSON that escapes every
+// character: an emoji, one character to our limits, becomes a 12-byte
+// surrogate-pair escape (Python's json module escapes non-ASCII text by
+// default). TestBodyLimits builds these worst cases.
+var (
+	// The largest valid single request, a 20,000-character email fully
+	// escaped, is about 0.25 MB.
+	singleBodyLimit = bodyLimit{bytes: 1 << 20}
+	// 1000 SMS or push notifications at their limits, fully escaped, are
+	// about 21 MB, and 1000 maximum-length emails in plain text about 19 MB.
+	// Only batches of long emails in escaped or non-Latin text can exceed
+	// it, and the error says to split them.
+	batchBodyLimit = bodyLimit{
+		bytes: 25 << 20,
+		hint:  "; split it into smaller batches (1000 SMS or push notifications always fit, long emails may not)",
+	}
+)
+
+type bodyLimit struct {
+	bytes int64
+	hint  string // added to the 413 message
+}
 
 // Repository is the storage the handlers need. notification.Store implements
 // it; tests can use a fake.
@@ -91,7 +111,7 @@ func (h *NotificationHandler) now() time.Time {
 // sent twice.
 func (h *NotificationHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var in notification.CreateInput
-	if !decodeJSON(w, r, &in) {
+	if !decodeJSON(w, r, &in, singleBodyLimit) {
 		return
 	}
 	in.IdempotencyKey = r.Header.Get(IdempotencyKeyHeader)
@@ -141,7 +161,7 @@ type batchResponse struct {
 // batch_id of the request that created them.
 func (h *NotificationHandler) CreateBatch(w http.ResponseWriter, r *http.Request) {
 	var req batchRequest
-	if !decodeJSON(w, r, &req) {
+	if !decodeJSON(w, r, &req, batchBodyLimit) {
 		return
 	}
 	inputs := make([]*notification.CreateInput, len(req.Notifications))
@@ -374,10 +394,11 @@ func (h *NotificationHandler) handleStoreError(w http.ResponseWriter, r *http.Re
 	}
 }
 
-// decodeJSON reads a JSON body strictly: unknown fields are rejected so that
-// typos like "reciptient" fail loudly instead of being ignored.
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+// decodeJSON reads a JSON body of at most limit strictly: unknown fields are
+// rejected so that typos like "reciptient" fail loudly instead of being
+// ignored.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, limit bodyLimit) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit.bytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 
@@ -391,7 +412,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
-		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", fmt.Sprintf("request body must be at most %d bytes", maxBodyBytes), nil)
+		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", fmt.Sprintf("request body must be at most %d MB%s", limit.bytes>>20, limit.hint), nil)
 		return false
 	}
 	writeError(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
