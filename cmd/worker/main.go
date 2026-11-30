@@ -24,6 +24,7 @@ import (
 	"github.com/semihbceylan/event-driven-notification-system/internal/database"
 	"github.com/semihbceylan/event-driven-notification-system/internal/events"
 	"github.com/semihbceylan/event-driven-notification-system/internal/httpapi"
+	"github.com/semihbceylan/event-driven-notification-system/internal/kafkaqueue"
 	"github.com/semihbceylan/event-driven-notification-system/internal/logging"
 	"github.com/semihbceylan/event-driven-notification-system/internal/metrics"
 	"github.com/semihbceylan/event-driven-notification-system/internal/notification"
@@ -86,6 +87,30 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	// The queue is either the notifications table itself, or Kafka, fed from
+	// that table by a relay (see internal/kafkaqueue).
+	store := notification.NewStore(pool)
+	var queue worker.Queue = store
+	var kq *kafkaqueue.Queue
+	if cfg.QueueBackend == "kafka" {
+		kq, err = kafkaqueue.New(ctx, kafkaqueue.Config{
+			Brokers:    cfg.KafkaBrokers,
+			Channels:   notification.Channels,
+			Partitions: int32(min(cfg.KafkaPartitions, 1000)),
+			Prefetch:   cfg.KafkaPrefetch,
+		}, store, logger)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			kq.Close(closeCtx)
+		}()
+		queue = kq
+		go kafkaqueue.NewRelay(store, kq.Producer(), cfg.RelayBatchSize, cfg.RelayInterval, logger).Run(ctx)
+	}
+
 	w := worker.New(
 		worker.Config{
 			Channels:        notification.Channels,
@@ -102,7 +127,7 @@ func run(logger *slog.Logger) error {
 				MaxCooldown: cfg.BreakerMaxCooldown,
 			},
 		},
-		notification.NewStore(pool),
+		queue,
 		providers,
 		ratelimit.New(rdb, cfg.RateLimitPerSecond, time.Second),
 		metrics.NewWorker(reg),
@@ -120,6 +145,9 @@ func run(logger *slog.Logger) error {
 		"postgres": pool,
 		"redis":    httpapi.PingFunc(func(ctx context.Context) error { return rdb.Ping(ctx).Err() }),
 	}}
+	if kq != nil {
+		health.Deps["kafka"] = kq
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Live)
 	mux.HandleFunc("GET /readyz", health.Ready)
@@ -140,6 +168,7 @@ func run(logger *slog.Logger) error {
 	logger.Info("worker started",
 		"max_in_flight_per_channel", cfg.MaxInFlightPerChannel,
 		"priority_weights", cfg.PriorityWeights,
+		"queue_backend", cfg.QueueBackend,
 		"rate_limit_per_second", cfg.RateLimitPerSecond,
 		"provider", providers.ActiveName(),
 		"http_addr", cfg.WorkerHTTPAddr,

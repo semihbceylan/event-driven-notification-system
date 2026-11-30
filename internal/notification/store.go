@@ -228,7 +228,7 @@ func (s *Store) Retry(ctx context.Context, id uuid.UUID, extraAttempts int) (Not
 	n, err := scanNotification(s.pool.QueryRow(ctx, `
 		UPDATE notifications
 		SET status = 'pending', max_attempts = attempts + $2, next_attempt_at = now(),
-		    locked_until = NULL, updated_at = now()
+		    locked_until = NULL, enqueued_at = NULL, updated_at = now()
 		WHERE id = $1 AND status = 'failed'
 		RETURNING `+columns, id, extraAttempts))
 	if err == nil {

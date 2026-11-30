@@ -32,6 +32,8 @@ Requirements: Docker. Go 1.27+ is only needed to run the tests outside Docker.
 docker compose up --build
 ```
 
+To run the queue on **Kafka** instead of Postgres: `make up-kafka` (see [Kafka queue](#kafka-queue)).
+
 The assessment's **webhook.site** provider is one command away: `make webhook-url SELECT=1` (details
 [below](#webhook-site)). Until then, messages go to a built-in mock so the stack works offline.
 
@@ -256,8 +258,38 @@ the same row. This gives several features with little code:
   can never leave a message saved but not queued (or the reverse).
 
 The required throughput is well within what this handles: 100 msg/s × 3 channels is at most ~300
-claims per second. At much higher volumes I would move the queue to Kafka or RabbitMQ behind the same
-`Queue` interface, keeping Postgres for status.
+claims per second. For much higher volumes the queue can also run on Kafka, behind the same `Queue`
+interface (below).
+
+### Kafka queue
+
+`QUEUE_BACKEND=kafka` (`make up-kafka`) moves the queue to Kafka. The worker code does not change:
+`internal/kafkaqueue` implements the same `Queue` interface.
+
+```
+API ──insert──▶ Postgres ──relay (outbox)──▶ topic per channel and priority ──▶ lane ──claim by ID──▶ worker
+```
+
+- **Postgres stays the source of truth and the scheduler.** Kafka has no per-message delay, so scheduled
+  sends and retry backoff stay in Postgres: a **relay** in the worker publishes a row only once it is due.
+- **No dual write.** The table is its own outbox: the relay locks due rows, publishes them and sets
+  `enqueued_at` in one transaction. A crash after publishing publishes them again, which is harmless.
+- **Claim by ID.** A consumer claims each message's notification with a conditional update. A message
+  that no longer applies is skipped and committed: the notification was cancelled, already claimed
+  through a duplicate, or put back to wait for a retry (it is published again when due). Delivery stays
+  at-least-once, with the same reaper and fencing as before.
+- **One topic per channel and priority** (`notifications.sms.high`, …), each with its own consumer and
+  in-memory lane. A backed-up low-priority lane never blocks high, and the worker's weighted turns choose
+  which lane to claim from, exactly as with Postgres.
+- **Offsets** are committed only for messages that were claimed or skipped. A message still in a lane
+  when a worker stops or loses a partition is delivered again, and the claim sorts out whether it applies.
+- **Consumer groups** split each topic's partitions (`KAFKA_PARTITIONS`, default 6) across worker replicas.
+
+What it changes: the database no longer serves every claim of every worker (a claim is a lookup by
+primary key instead of a queue scan), bursts are buffered in Kafka, and workers scale by partitions. What
+it costs: another system to run, a relay hop (up to `RELAY_INTERVAL`, 50ms, plus Kafka latency), and
+duplicate or stale messages that must be filtered. At the assessment's 300 sends/s, Postgres alone is
+enough; Kafka is the path for much higher volumes, and it matches what Insider runs (Kafka and Kinesis).
 
 ### Delivery and retries
 
@@ -506,6 +538,11 @@ All settings are environment variables; docker compose passes the main ones thro
 | `POLL_INTERVAL` | `200ms` | Idle sender sleep when the queue is empty |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (compose: Jaeger) | Where to send traces; tracing is off when unset |
+| `QUEUE_BACKEND` | `postgres` | `postgres` or `kafka` |
+| `KAFKA_BROKERS` | `localhost:9092` | Comma-separated, Kafka queue only |
+| `KAFKA_PARTITIONS` | `6` | Partitions per topic, when the topic is created |
+| `KAFKA_PREFETCH` | `100` | Messages each lane holds ahead of claims |
+| `RELAY_BATCH_SIZE` / `RELAY_INTERVAL` | `500` / `50ms` | Relay: rows per publish, wait when nothing is due |
 
 ## Testing
 
@@ -518,8 +555,8 @@ make smoke           # end-to-end checks against the running stack (scripts/smok
 
 **CI** (GitHub Actions, `.github/workflows/ci.yml`) runs on every push and pull request:
 gofmt, `go vet` and golangci-lint; Go tests with the race detector, including the testcontainers
-integration tests; dashboard tests and type-checked build; then the whole stack with
-`docker compose up` and `scripts/smoke.sh`, which checks delivery, idempotency, validation, and that a
+integration tests; dashboard tests and type-checked build; then the whole stack, once with the Postgres
+queue and once with the Kafka queue, with `docker compose up` and `scripts/smoke.sh`, which checks delivery, idempotency, validation, and that a
 simulated provider outage pauses delivery without failing any message.
 
 | Layer | What is covered |
@@ -566,6 +603,7 @@ internal/metrics     Prometheus metrics
 internal/logging     slog setup, correlation ID context
 internal/events      Status events: Redis pub/sub and WebSocket fan-out
 internal/tracing     OpenTelemetry setup, sampling, trace context propagation through the database
+internal/kafkaqueue  Kafka queue: relay (outbox), per-priority consumers, claim by ID
 web/                 Vue dashboard (Vite, TypeScript, nginx)
 migrations/          Versioned SQL migrations (goose)
 deploy/prometheus/   Prometheus scrape config
