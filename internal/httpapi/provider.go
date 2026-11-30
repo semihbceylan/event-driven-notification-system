@@ -42,7 +42,7 @@ func (h ProviderHandler) Put(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name string `json:"name"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body, singleBodyLimit) {
 		return
 	}
 	known := false
