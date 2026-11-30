@@ -88,13 +88,13 @@ func run(logger *slog.Logger) error {
 
 	w := worker.New(
 		worker.Config{
-			Channels:          notification.Channels,
-			WorkersPerChannel: cfg.WorkersPerChannel,
-			PollInterval:      cfg.PollInterval,
-			LockTimeout:       cfg.LockTimeout,
-			RetryBaseDelay:    cfg.RetryBaseDelay,
-			RetryMaxDelay:     cfg.RetryMaxDelay,
-			ReapInterval:      cfg.ReapInterval,
+			Channels:       notification.Channels,
+			MaxInFlight:    cfg.MaxInFlightPerChannel,
+			PollInterval:   cfg.PollInterval,
+			LockTimeout:    cfg.LockTimeout,
+			RetryBaseDelay: cfg.RetryBaseDelay,
+			RetryMaxDelay:  cfg.RetryMaxDelay,
+			ReapInterval:   cfg.ReapInterval,
 			Breaker: breaker.Config{
 				Threshold:   cfg.BreakerThreshold,
 				Cooldown:    cfg.BreakerCooldown,
@@ -137,7 +137,7 @@ func run(logger *slog.Logger) error {
 	}()
 
 	logger.Info("worker started",
-		"workers_per_channel", cfg.WorkersPerChannel,
+		"max_in_flight_per_channel", cfg.MaxInFlightPerChannel,
 		"rate_limit_per_second", cfg.RateLimitPerSecond,
 		"provider", providers.ActiveName(),
 		"http_addr", cfg.WorkerHTTPAddr,

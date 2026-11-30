@@ -1,13 +1,22 @@
 // Package worker delivers queued notifications.
 //
-// Each channel gets its own pool of sender goroutines. A sender loops:
+// Each channel has one dispatcher, which loops:
 //
 //	check the channel's circuit breaker -> claim the next due notification
-//	-> wait for a rate-limit slot -> send it -> record the result
-//	(sent, retry later, or failed)
+//	-> wait for a rate-limit slot -> start sending it in its own goroutine
 //
-// Channels have separate pools and breakers so a slow or failing provider
-// for one channel (say email) cannot hold up the others.
+// and each send then records its result (sent, retry later, or failed).
+// Throughput is therefore set by the rate limiter, not by how long the
+// provider takes to answer: with 100 slots per second and 300ms per call,
+// about 30 sends are in progress at once. MaxInFlight caps that number, so a
+// provider that hangs cannot pile up unbounded goroutines.
+//
+// A notification is claimed just before its rate-limit slot, never earlier,
+// so a high-priority message that arrives during a burst is next in line
+// instead of waiting behind rows a worker already holds.
+//
+// Channels have separate dispatchers and breakers so a slow or failing
+// provider for one channel (say email) cannot hold up the others.
 package worker
 
 import (
@@ -57,9 +66,12 @@ type EventPublisher interface {
 }
 
 type Config struct {
-	Channels          []notification.Channel
-	WorkersPerChannel int
-	// PollInterval is how long an idle sender sleeps when the queue is empty
+	Channels []notification.Channel
+	// MaxInFlight is the most sends one channel may have in progress at once
+	// in this process. Throughput is min(rate limit, MaxInFlight / provider
+	// latency), so 200 keeps 100/s up to a 2s provider latency.
+	MaxInFlight int
+	// PollInterval is how long the dispatcher sleeps when the queue is empty
 	// or the channel's breaker is open.
 	PollInterval time.Duration
 	// LockTimeout is how long a claimed notification stays reserved. It must
@@ -135,18 +147,16 @@ func (w *Worker) emit(ctx context.Context, n notification.Notification, status n
 	w.events.Publish(ctx, events.FromNotification(n, w.now()))
 }
 
-// Run starts all senders and the reaper, and blocks until ctx is cancelled
-// and in-flight sends have finished.
+// Run starts a dispatcher per channel and the reaper, and blocks until ctx
+// is cancelled and in-flight sends have finished.
 func (w *Worker) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, ch := range w.cfg.Channels {
-		for range w.cfg.WorkersPerChannel {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				w.senderLoop(ctx, ch)
-			}()
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.dispatch(ctx, ch)
+		}()
 	}
 	wg.Add(1)
 	go func() {
@@ -156,39 +166,87 @@ func (w *Worker) Run(ctx context.Context) {
 	wg.Wait()
 }
 
-func (w *Worker) senderLoop(ctx context.Context, ch notification.Channel) {
+// dispatch hands one channel's notifications to send goroutines, one per
+// rate-limit slot, with at most MaxInFlight in progress. It returns once ctx
+// is cancelled and every send it started has been recorded.
+func (w *Worker) dispatch(ctx context.Context, ch notification.Channel) {
+	inFlight := make(chan struct{}, max(1, w.cfg.MaxInFlight))
+	var sends sync.WaitGroup
+	defer sends.Wait()
+
 	for ctx.Err() == nil {
-		worked, err := w.ProcessOne(ctx, ch)
-		switch {
-		case err != nil:
-			w.logger.Error("processing failed", "channel", ch, "error", err)
-			sleep(ctx, time.Second) // e.g. database down: do not spin
-		case !worked:
-			sleep(ctx, w.cfg.PollInterval)
+		select {
+		case inFlight <- struct{}{}:
+		case <-ctx.Done():
+			return
 		}
+		d, worked, err := w.prepare(ctx, ch)
+		if d == nil {
+			<-inFlight
+			switch {
+			case err != nil:
+				w.logger.Error("processing failed", "channel", ch, "error", err)
+				sleep(ctx, time.Second) // e.g. database down: do not spin
+			case !worked:
+				sleep(ctx, w.cfg.PollInterval)
+			}
+			continue
+		}
+		sends.Add(1)
+		go func() {
+			defer sends.Done()
+			defer func() { <-inFlight }()
+			if err := w.deliver(d); err != nil {
+				w.logger.Error("recording delivery result failed", "channel", ch, "error", err)
+			}
+		}()
 	}
 }
 
-// ProcessOne claims and delivers at most one notification. worked is false
-// if nothing was done: the queue had nothing due, or the channel's breaker
-// is open.
+// ProcessOne claims and delivers at most one notification, start to finish.
+// worked is false if nothing was done: the queue had nothing due, or the
+// channel's breaker is open.
 func (w *Worker) ProcessOne(ctx context.Context, ch notification.Channel) (worked bool, err error) {
+	d, worked, err := w.prepare(ctx, ch)
+	if d == nil {
+		return worked, err
+	}
+	return true, w.deliver(d)
+}
+
+// delivery is a claimed notification that holds a rate-limit slot and is
+// ready to send. If the channel's breaker was half-open, it also holds the
+// breaker's single probe, which deliver reports back.
+type delivery struct {
+	n notification.Notification
+	// ctx carries the delivery's span. It is not cancelled by shutdown: a
+	// half-done send is worse than a slightly slower shutdown.
+	ctx  context.Context
+	span trace.Span
+	log  *slog.Logger
+	br   *breaker.Breaker
+}
+
+// prepare checks the breaker, claims the next due notification and waits for
+// a rate-limit slot. It returns a nil delivery when there is nothing to send;
+// worked then says whether a notification was claimed and handed back.
+func (w *Worker) prepare(ctx context.Context, ch notification.Channel) (d *delivery, worked bool, err error) {
 	br := w.breakers[ch]
 	// While the breaker is open we do not even claim: queued notifications
 	// keep all their attempts until the provider is back.
 	if br != nil && !br.Allow() {
-		return false, nil
+		return nil, false, nil
 	}
-	sent := false
+	sending := false
 	defer func() {
-		if br != nil && !sent {
-			br.Release() // let another sender probe if this one never sent
+		if br != nil && !sending {
+			br.Release() // let another probe through if this one never sent
 		}
 	}()
 
 	n, ok, err := w.queue.Claim(ctx, ch, w.cfg.LockTimeout)
 	if err != nil || !ok {
-		return false, err
+		return nil, false, err
 	}
 
 	// Continue the trace of the API request that created the notification,
@@ -204,7 +262,6 @@ func (w *Worker) ProcessOne(ctx context.Context, ch notification.Channel) (worke
 			attribute.String("correlation_id", deref(n.CorrelationID)),
 		),
 	)
-	defer span.End()
 
 	w.emit(ctx, n, notification.StatusProcessing, "", nil)
 
@@ -217,13 +274,11 @@ func (w *Worker) ProcessOne(ctx context.Context, ch notification.Channel) (worke
 	if traceID := tracing.TraceID(ctx); traceID != "" {
 		log = log.With("trace_id", traceID)
 	}
-
-	// From here on, finish the job even if shutdown starts: a half-done send
-	// is worse than a slightly slower shutdown.
 	jobCtx := context.WithoutCancel(ctx)
 
 	waitStart := w.now()
 	if err := w.limiter.Wait(ctx, string(ch)); err != nil {
+		defer span.End()
 		// Shutting down, or Redis is unreachable. We never send without a
 		// rate-limit slot, so hand the notification back untouched.
 		relErr := w.queue.Release(jobCtx, n)
@@ -232,22 +287,30 @@ func (w *Worker) ProcessOne(ctx context.Context, ch notification.Channel) (worke
 		}
 		n.Attempts--
 		w.emit(jobCtx, n, notification.StatusPending, "", relErr)
-		if errors.Is(err, context.Canceled) {
-			return true, nil
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return nil, true, nil
 		}
-		return true, err
+		return nil, true, err
 	}
 	w.metrics.RateLimitWait(string(ch), w.now().Sub(waitStart))
 
+	sending = true
+	return &delivery{n: n, ctx: jobCtx, span: span, log: log, br: br}, true, nil
+}
+
+// deliver sends a prepared notification and records the result.
+func (w *Worker) deliver(d *delivery) error {
+	defer d.span.End()
+	n, ctx, span, log, br, ch := d.n, d.ctx, d.span, d.log, d.br, d.n.Channel
+
 	start := w.now()
-	resp, sendErr := w.sender.Send(jobCtx, provider.Request{
+	resp, sendErr := w.sender.Send(ctx, provider.Request{
 		To:             n.Recipient,
 		Channel:        string(n.Channel),
 		Content:        n.Content,
 		IdempotencyKey: n.ID.String(),
 		CorrelationID:  deref(n.CorrelationID),
 	})
-	sent = true
 	attempt := notification.Attempt{StartedAt: start, Duration: w.now().Sub(start)}
 
 	if sendErr == nil {
@@ -258,11 +321,12 @@ func (w *Worker) ProcessOne(ctx context.Context, ch notification.Channel) (worke
 		w.metrics.ProviderCall(string(ch), "success", attempt.Duration)
 		w.metrics.Processed(string(ch), "sent")
 		w.metrics.Delivered(string(ch), string(n.Priority), w.now().Sub(dueAt(n)))
-		if err = w.queue.MarkSent(jobCtx, n, resp.MessageID, attempt); err == nil {
+		err := w.queue.MarkSent(ctx, n, resp.MessageID, attempt)
+		if err == nil {
 			log.Info("notification sent", "provider_message_id", resp.MessageID, "duration_ms", attempt.Duration.Milliseconds())
 		}
-		w.emit(jobCtx, n, notification.StatusSent, "", err)
-		return true, w.checkRecord(log, err)
+		w.emit(ctx, n, notification.StatusSent, "", err)
+		return w.checkRecord(log, err)
 	}
 
 	pe := provider.AsError(sendErr)
@@ -288,11 +352,11 @@ func (w *Worker) ProcessOne(ctx context.Context, ch notification.Channel) (worke
 	if !pe.Retryable || n.Attempts >= n.MaxAttempts {
 		span.SetAttributes(attribute.String("notification.outcome", "failed"))
 		w.metrics.Processed(string(ch), "failed")
-		err = w.queue.MarkFailed(jobCtx, n, attempt)
-		w.emit(jobCtx, n, notification.StatusFailed, attempt.Error, err)
+		err := w.queue.MarkFailed(ctx, n, attempt)
+		w.emit(ctx, n, notification.StatusFailed, attempt.Error, err)
 		log.Warn("notification failed permanently", "error", attempt.Error, "status_code", pe.StatusCode,
 			"retryable", pe.Retryable, "max_attempts", n.MaxAttempts)
-		return true, w.checkRecord(log, err)
+		return w.checkRecord(log, err)
 	}
 
 	delay := Backoff(n.Attempts, w.cfg.RetryBaseDelay, w.cfg.RetryMaxDelay, w.rand)
@@ -301,10 +365,10 @@ func (w *Worker) ProcessOne(ctx context.Context, ch notification.Channel) (worke
 	}
 	span.SetAttributes(attribute.String("notification.outcome", "retry"), attribute.String("retry.in", delay.String()))
 	w.metrics.Processed(string(ch), "retry")
-	err = w.queue.MarkRetry(jobCtx, n, w.now().Add(delay), attempt)
-	w.emit(jobCtx, n, notification.StatusPending, attempt.Error, err)
+	err := w.queue.MarkRetry(ctx, n, w.now().Add(delay), attempt)
+	w.emit(ctx, n, notification.StatusPending, attempt.Error, err)
 	log.Info("notification will be retried", "error", attempt.Error, "status_code", pe.StatusCode, "retry_in", delay.String())
-	return true, w.checkRecord(log, err)
+	return w.checkRecord(log, err)
 }
 
 // ResetBreakers closes every channel's breaker. Called when the provider is
