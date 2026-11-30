@@ -15,6 +15,10 @@
 // so a high-priority message that arrives during a burst is next in line
 // instead of waiting behind rows a worker already holds.
 //
+// Priorities share a busy channel by weight (PriorityWeights, 70/20/10 by
+// default) instead of strictly, so a steady stream of high-priority messages
+// cannot starve low priority forever (see prioritySlots).
+//
 // Channels have separate dispatchers and breakers so a slow or failing
 // provider for one channel (say email) cannot hold up the others.
 package worker
@@ -44,6 +48,7 @@ import (
 // Queue is the part of notification.Store the worker uses.
 type Queue interface {
 	Claim(ctx context.Context, ch notification.Channel, lockFor time.Duration) (notification.Notification, bool, error)
+	ClaimPriority(ctx context.Context, ch notification.Channel, p notification.Priority, lockFor time.Duration) (notification.Notification, bool, error)
 	MarkSent(ctx context.Context, n notification.Notification, providerMessageID string, a notification.Attempt) error
 	MarkRetry(ctx context.Context, n notification.Notification, nextAttemptAt time.Time, a notification.Attempt) error
 	MarkFailed(ctx context.Context, n notification.Notification, a notification.Attempt) error
@@ -71,6 +76,11 @@ type Config struct {
 	// in this process. Throughput is min(rate limit, MaxInFlight / provider
 	// latency), so 200 keeps 100/s up to a 2s provider latency.
 	MaxInFlight int
+	// PriorityWeights are the shares of high, normal and low priority when
+	// all three have work waiting, e.g. {70, 20, 10}. Unused share goes to
+	// the others. A priority with weight 0 has no guaranteed share; the zero
+	// value means strict priority.
+	PriorityWeights [3]int
 	// PollInterval is how long the dispatcher sleeps when the queue is empty
 	// or the channel's breaker is open.
 	PollInterval time.Duration
@@ -92,6 +102,7 @@ type Worker struct {
 	logger   *slog.Logger
 	metrics  *metrics.Worker
 	breakers map[notification.Channel]*breaker.Breaker
+	slots    map[notification.Channel]*prioritySlots
 	events   EventPublisher
 
 	now  func() time.Time
@@ -107,9 +118,11 @@ func New(cfg Config, q Queue, s Sender, l Limiter, m *metrics.Worker, logger *sl
 	w := &Worker{
 		cfg: cfg, queue: q, sender: s, limiter: l, metrics: m, logger: logger,
 		breakers: make(map[notification.Channel]*breaker.Breaker),
+		slots:    make(map[notification.Channel]*prioritySlots),
 		now:      time.Now, rand: rand.Float64,
 	}
 	for _, ch := range cfg.Channels {
+		w.slots[ch] = &prioritySlots{weights: cfg.PriorityWeights}
 		b := breaker.New(cfg.Breaker)
 		b.OnStateChange(func(from, to breaker.State) {
 			m.BreakerState(string(ch), int(to))
@@ -244,7 +257,7 @@ func (w *Worker) prepare(ctx context.Context, ch notification.Channel) (d *deliv
 		}
 	}()
 
-	n, ok, err := w.queue.Claim(ctx, ch, w.cfg.LockTimeout)
+	n, ok, err := w.claim(ctx, ch)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -296,6 +309,54 @@ func (w *Worker) prepare(ctx context.Context, ch notification.Channel) (d *deliv
 
 	sending = true
 	return &delivery{n: n, ctx: jobCtx, span: span, log: log, br: br}, true, nil
+}
+
+// claim takes the next due notification, preferring the priority whose turn
+// it is. On high's turn, or when the preferred priority has nothing due, it
+// falls back to strict order (high, normal, low): unused share goes to the
+// others, and nothing waits while there is capacity. Seven turns in ten
+// (at 70/20/10) are therefore one query, the others at most two, and both
+// queries are index scans.
+func (w *Worker) claim(ctx context.Context, ch notification.Channel) (notification.Notification, bool, error) {
+	if p := w.slots[ch].next(); p != notification.PriorityHigh {
+		n, ok, err := w.queue.ClaimPriority(ctx, ch, p, w.cfg.LockTimeout)
+		if err != nil || ok {
+			return n, ok, err
+		}
+	}
+	return w.queue.Claim(ctx, ch, w.cfg.LockTimeout)
+}
+
+// prioritySlots decides which priority each claim prefers, so that on a busy
+// channel the priorities share sends by weight. It uses smooth weighted
+// round-robin (as nginx does for upstreams), which spreads each priority's
+// turns evenly: 70/20/10 gives H H N H H L H H N H, not seven highs in a row.
+type prioritySlots struct {
+	mu      sync.Mutex
+	weights [3]int // high, normal, low
+	current [3]int
+}
+
+var byRank = [3]notification.Priority{notification.PriorityHigh, notification.PriorityNormal, notification.PriorityLow}
+
+// next returns the priority whose turn it is. A nil or all-zero
+// prioritySlots always returns high, which makes claim strict.
+func (s *prioritySlots) next() notification.Priority {
+	if s == nil {
+		return notification.PriorityHigh
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total, best := 0, 0
+	for i, w := range s.weights {
+		s.current[i] += w
+		total += w
+		if s.current[i] > s.current[best] {
+			best = i
+		}
+	}
+	s.current[best] -= total
+	return byRank[best]
 }
 
 // deliver sends a prepared notification and records the result.

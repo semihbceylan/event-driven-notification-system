@@ -42,6 +42,10 @@ func (q *fakeQueue) Claim(context.Context, notification.Channel, time.Duration) 
 	return n, true, nil
 }
 
+func (q *fakeQueue) ClaimPriority(ctx context.Context, ch notification.Channel, _ notification.Priority, lock time.Duration) (notification.Notification, bool, error) {
+	return q.Claim(ctx, ch, lock)
+}
+
 func (q *fakeQueue) record() error {
 	if q.recordFn != nil {
 		return q.recordFn()
@@ -213,6 +217,10 @@ type countingQueue struct {
 func (q *countingQueue) Claim(context.Context, notification.Channel, time.Duration) (notification.Notification, bool, error) {
 	q.claims++
 	return *pending(1), true, nil
+}
+
+func (q *countingQueue) ClaimPriority(ctx context.Context, ch notification.Channel, _ notification.Priority, lock time.Duration) (notification.Notification, bool, error) {
+	return q.Claim(ctx, ch, lock)
 }
 
 func TestBreakerStopsClaimsDuringOutage(t *testing.T) {
