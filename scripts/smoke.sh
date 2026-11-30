@@ -47,6 +47,11 @@ curl -sf -X PUT "$MOCK/admin/config" -d '{"failure_rate":0.1,"failure_status":50
 echo "Health"
 [[ $(curl -sf "$API/readyz" | jq -r .status) == ok ]] && pass "API ready" || fail "API not ready"
 [[ $(curl -sf "$WORKER/readyz" | jq -r .status) == ok ]] && pass "worker ready" || fail "worker not ready"
+if [[ $(curl -sf "$WORKER/readyz" | jq -r '.checks.kafka // empty') == ok ]]; then
+  pass "queue: Kafka (reachable)"
+else
+  pass "queue: Postgres"
+fi
 
 echo "Idempotency and validation"
 key="smoke-$(date +%s%N)"

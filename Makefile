@@ -1,10 +1,13 @@
-.PHONY: up down logs build test test-web smoke webhook-url lint fmt
+.PHONY: up up-kafka down logs build test test-web smoke webhook-url lint fmt
 
 up:            ## Start the whole stack
 	docker compose up --build
 
+up-kafka:      ## Start the whole stack with the queue on Kafka
+	docker compose -f docker-compose.yml -f docker-compose.kafka.yml up --build
+
 down:          ## Stop the stack and delete its data
-	docker compose down -v
+	docker compose -f docker-compose.yml -f docker-compose.kafka.yml down -v
 
 logs:
 	docker compose logs -f api worker
