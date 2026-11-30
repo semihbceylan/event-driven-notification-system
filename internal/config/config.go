@@ -26,9 +26,9 @@ type Config struct {
 	// RateLimitPerSecond is the maximum number of messages sent per second
 	// for each channel, shared across all worker replicas.
 	RateLimitPerSecond int
-	// WorkersPerChannel is the number of concurrent senders per channel
-	// inside one worker process.
-	WorkersPerChannel int
+	// MaxInFlightPerChannel caps how many sends one channel may have in
+	// progress at once inside one worker process.
+	MaxInFlightPerChannel int
 	// MaxAttempts is how many times delivery is tried before a
 	// notification is marked failed.
 	MaxAttempts int
@@ -83,7 +83,7 @@ func Load() (Config, error) {
 	if cfg.RateLimitPerSecond, err = getInt("RATE_LIMIT_PER_SECOND", 100); err != nil {
 		return Config{}, err
 	}
-	if cfg.WorkersPerChannel, err = getInt("WORKERS_PER_CHANNEL", 10); err != nil {
+	if cfg.MaxInFlightPerChannel, err = getInt("MAX_IN_FLIGHT_PER_CHANNEL", 200); err != nil {
 		return Config{}, err
 	}
 	if cfg.MaxAttempts, err = getInt("MAX_ATTEMPTS", 5); err != nil {

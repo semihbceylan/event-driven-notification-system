@@ -207,7 +207,7 @@ flowchart LR
     C[Client] -->|REST| API
     subgraph Service
         API[API<br/>cmd/api]
-        W[Worker<br/>cmd/worker<br/>sender pool per channel]
+        W[Worker<br/>cmd/worker<br/>dispatcher per channel]
     end
     API -->|insert / query| PG[(PostgreSQL<br/>notifications = queue<br/>delivery_attempts = audit)]
     W -->|claim with SKIP LOCKED<br/>record result| PG
@@ -224,9 +224,10 @@ flowchart LR
 
 - **API** (`cmd/api`): validates and stores notifications, and serves status, listing, metrics and docs.
   It runs the database migrations on startup.
-- **Worker** (`cmd/worker`): for each channel, a pool of senders loops **circuit breaker check → claim
-  → rate-limit slot → send → record result**. It also runs a reaper for crashed workers. Both API and
-  worker are stateless and can run as many replicas as needed.
+- **Worker** (`cmd/worker`): for each channel, a dispatcher loops **circuit breaker check → claim →
+  rate-limit slot**, then hands the notification to a goroutine that **sends it and records the result**
+  (see [Throughput](#throughput)). It also runs a reaper for crashed workers. Both API and worker are
+  stateless and can run as many replicas as needed.
 - **PostgreSQL** is the source of truth *and* the queue (see below). **Redis** holds the shared rate limiter.
 
 Lifecycle of a notification:
@@ -276,7 +277,7 @@ claims per second. At much higher volumes I would move the queue to Kafka or Rab
 - **Delivery guarantee: at-least-once.** If a worker crashes after the provider accepted a message but
   before saving the result, the message is sent again. The notification ID goes out as an
   `Idempotency-Key` header so a provider that supports it can drop the duplicate.
-- **Graceful shutdown:** on SIGTERM, senders stop claiming, and in-flight sends finish and are recorded.
+- **Graceful shutdown:** on SIGTERM, dispatchers stop claiming, and in-flight sends finish and are recorded.
 
 ### Circuit breaker
 
@@ -291,6 +292,9 @@ Each channel therefore has a circuit breaker (`internal/breaker`):
 - **Half-open:** after a cooldown, exactly one probe is sent. Success closes the breaker; failure doubles
   the cooldown (5s → 10s → 20s … up to 1 min).
 - **Not counted:** permanent 4xx errors. They mean the provider is up and rejected one message.
+- **Sends already in progress** when the provider goes down still fail, and each uses one attempt (then
+  retries normally). That is about rate × latency messages: ~3 with the mock, up to 200
+  (`MAX_IN_FLIGHT_PER_CHANNEL`) if the provider hangs until the 5s timeout.
 
 Measured with a simulated 60-second outage and 300 queued SMS: **13 provider calls** during the outage
 (the probes) instead of ~1500. Then **all 300 were sent, none failed** (287 on the first try). The cost
@@ -314,6 +318,41 @@ milliseconds. If a provider enforces its limit strictly, configure headroom, e.g
 
 If Redis is unreachable, workers stop sending, and return claimed notifications to the queue, rather
 than sending without a limit.
+
+### Throughput
+
+The rate limiter should be the only thing that limits throughput. The first version did not achieve
+that: each channel had 10 senders, and each one waited for its own provider call before claiming the
+next notification. Throughput was therefore 10 ÷ provider latency. The mock answers in 30ms, so demos
+reached 100/s, but a real provider would not:
+
+| Provider latency | 10 senders (before) | Dispatcher (now) |
+|---|---|---|
+| 30ms (the mock) | 100/s | 100/s |
+| 300ms | 35/s | 100/s |
+| 1s | 10/s | 100/s |
+
+Measured by `TestThroughputReachesRateLimit` (`internal/worker/dispatch_test.go`), which runs the real
+worker loop against a provider with a fixed latency and a 100/s limiter.
+
+Now each channel has one **dispatcher**: it checks the breaker, claims the next notification, waits for a
+rate-limit slot, and starts the send in its own goroutine. Up to `MAX_IN_FLIGHT_PER_CHANNEL` (200) sends
+can be in progress at once, so throughput is min(rate limit, 200 ÷ latency): the full 100/s up to a 2s
+provider latency. The cap keeps a hanging provider from piling up goroutines; the provider timeout (5s)
+and the circuit breaker cut off the rest.
+
+Why one dispatcher rather than simply more senders:
+
+- **Priority stays exact.** A notification is claimed only once its slot is next. With 100 senders,
+  up to 100 claimed rows per channel would sit waiting for slots, and a high-priority message arriving
+  in a burst would queue behind them.
+- **Idle cost stays flat.** An idle dispatcher polls about 5 times a second per channel. 100 idle senders
+  per channel would make ~1500 empty claim queries a second per worker process.
+- **No tuning per provider.** The number of concurrent sends follows from the rate and the latency
+  (100/s × 300ms ≈ 30) instead of being configured.
+
+The breaker still sends exactly one probe when half-open: the dispatcher takes the probe, and the send
+goroutine reports its result (tested in `TestDispatchSendsOneProbeWhileHalfOpen`).
 
 ### Idempotency
 
@@ -421,7 +460,7 @@ All settings are environment variables; docker compose passes the main ones thro
 | `WEBHOOK_SITE_URL` | unset | Compose only: adds your webhook.site URL to `PROVIDERS` |
 | `PROVIDER_TIMEOUT` | `5s` | Per provider request |
 | `RATE_LIMIT_PER_SECOND` | `100` | Per channel, across all workers |
-| `WORKERS_PER_CHANNEL` | `10` | Concurrent senders per channel per worker process |
+| `MAX_IN_FLIGHT_PER_CHANNEL` | `200` | Most sends one channel may have in progress at once, per worker process |
 | `MAX_ATTEMPTS` | `5` | Delivery attempts before `failed` |
 | `RETRY_BASE_DELAY` / `RETRY_MAX_DELAY` | `2s` / `10m` | Backoff range |
 | `BREAKER_THRESHOLD` | `5` | Consecutive temporary failures that open the breaker |
@@ -448,7 +487,7 @@ simulated provider outage pauses delivery without failing any message.
 
 | Layer | What is covered |
 |---|---|
-| Unit | Validation rules, backoff, circuit breaker states, provider error classification, worker decisions (sent/retry/fail, breaker stops claims, shutdown releases work), HTTP handlers |
+| Unit | Validation rules, backoff, circuit breaker states, provider error classification, worker decisions (sent/retry/fail, breaker stops claims, shutdown releases work), dispatcher (rate limit reached at any provider latency, in-flight cap, shutdown waits for sends, one probe while half-open), HTTP handlers |
 | Integration (real Postgres and Redis) | Idempotency under 20 concurrent duplicates; 10 workers never claim the same row; priority order; fencing against stale workers; reaper; pagination and filters; metrics queries; limiter never exceeds its limit across 8 concurrent callers |
 | Contract | Every route is in `openapi.yaml` and vice versa; every `$ref` resolves |
 | WebSocket | Real connection through the middleware: events are delivered, filtered by batch, and clients are cleaned up on disconnect; slow clients are dropped |
@@ -502,6 +541,9 @@ deploy/prometheus/   Prometheus scrape config
 - **At-least-once delivery:** a crash at the wrong moment can send a duplicate (see above).
 - **Circuit breakers are per process**, not shared through Redis.
 - **Workers poll** the queue (200 ms when idle). Postgres `LISTEN/NOTIFY` could wake them instantly.
+- **One claim per query.** A dispatcher claims one row at a time (a few ms each), which is plenty for
+  100/s but would cap a much higher rate limit at a few hundred per second per process. Claiming in
+  batches (`LIMIT n`) would lift that.
 - **No authentication or multi-tenancy**: out of scope for the assessment. In production I would add API
   keys per client and scope idempotency keys per client.
 - **One provider URL for all channels.** Real systems would have a provider per channel, possibly
