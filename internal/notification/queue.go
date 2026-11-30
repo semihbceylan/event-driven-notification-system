@@ -95,7 +95,7 @@ func (s *Store) MarkRetry(ctx context.Context, n Notification, nextAttemptAt tim
 	return s.finish(ctx, n, a, `
 		UPDATE notifications
 		SET status = 'pending', next_attempt_at = $3, last_error = $4,
-		    locked_until = NULL, updated_at = now()
+		    locked_until = NULL, enqueued_at = NULL, updated_at = now()
 		WHERE id = $1 AND status = 'processing' AND attempts = $2`,
 		nextAttemptAt, a.Error)
 }
@@ -113,7 +113,8 @@ func (s *Store) MarkFailed(ctx context.Context, n Notification, a Attempt) error
 func (s *Store) Release(ctx context.Context, n Notification) error {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE notifications
-		SET status = 'pending', attempts = attempts - 1, locked_until = NULL, updated_at = now()
+		SET status = 'pending', attempts = attempts - 1, locked_until = NULL,
+		    enqueued_at = NULL, updated_at = now()
 		WHERE id = $1 AND status = 'processing' AND attempts = $2`,
 		n.ID, n.Attempts)
 	if err != nil {
@@ -169,7 +170,7 @@ func (s *Store) RequeueStuck(ctx context.Context) (int64, error) {
 		UPDATE notifications
 		SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
 		    last_error = 'worker lock expired before the result was recorded',
-		    next_attempt_at = now(), locked_until = NULL, updated_at = now()
+		    next_attempt_at = now(), locked_until = NULL, enqueued_at = NULL, updated_at = now()
 		WHERE status = 'processing' AND locked_until < now()`)
 	if err != nil {
 		return 0, fmt.Errorf("requeue stuck: %w", err)
