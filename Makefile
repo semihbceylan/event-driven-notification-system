@@ -1,4 +1,4 @@
-.PHONY: up up-kafka down logs build test test-web smoke webhook-url lint fmt
+.PHONY: up up-kafka down bench logs build test test-web smoke webhook-url lint fmt
 
 up:            ## Start the whole stack
 	docker compose up --build
@@ -32,3 +32,6 @@ lint:          ## Needs golangci-lint v2 installed; CI runs it on every push
 
 fmt:
 	gofmt -w .
+
+bench:         ## Benchmark the Postgres and Kafka queues (needs Docker; ~5 min)
+	./scripts/bench.sh
