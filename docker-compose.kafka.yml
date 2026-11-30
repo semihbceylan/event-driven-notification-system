@@ -29,7 +29,7 @@ services:
       KAFKA_BROKERS: kafka:9092
       # Claims read from in-memory lanes, not the database, so polling them
       # often is cheap.
-      POLL_INTERVAL: 10ms
+      POLL_INTERVAL: ${POLL_INTERVAL:-10ms}
     depends_on:
       kafka:
         condition: service_healthy
