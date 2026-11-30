@@ -66,6 +66,34 @@ func TestQueue(t *testing.T) {
 		}
 	})
 
+	t.Run("claims one priority only, oldest first", func(t *testing.T) {
+		reset(t)
+		create(t, ChannelPush, PriorityHigh, past)
+		normalOld := create(t, ChannelPush, PriorityNormal, past.Add(-time.Minute))
+		normalNew := create(t, ChannelPush, PriorityNormal, past)
+		create(t, ChannelPush, PriorityNormal, time.Now().Add(time.Hour)) // not due yet
+		create(t, ChannelPush, PriorityLow, past.Add(-time.Hour))
+		create(t, ChannelSMS, PriorityNormal, past) // other channel
+
+		var order []uuid.UUID
+		for {
+			n, ok, err := store.ClaimPriority(ctx, ChannelPush, PriorityNormal, lock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				break
+			}
+			if n.Priority != PriorityNormal || n.Status != StatusProcessing {
+				t.Errorf("claimed row: priority=%s status=%s", n.Priority, n.Status)
+			}
+			order = append(order, n.ID)
+		}
+		if len(order) != 2 || order[0] != normalOld.ID || order[1] != normalNew.ID {
+			t.Errorf("claimed %v, want [%v %v]", order, normalOld.ID, normalNew.ID)
+		}
+	})
+
 	t.Run("does not claim scheduled or cancelled notifications", func(t *testing.T) {
 		reset(t)
 		create(t, ChannelSMS, PriorityHigh, time.Now().Add(time.Hour)) // scheduled for later
