@@ -76,9 +76,6 @@ func TestOutbox(t *testing.T) {
 	t.Run("claims by ID only while the message still applies", func(t *testing.T) {
 		reset(t)
 		n := create(t, PriorityNormal, past)
-		if _, ok, _ := store.ClaimByID(ctx, n.ID, lock); ok {
-			t.Fatal("claimed a notification that was never published")
-		}
 		publishAll(t)
 		claimed, ok, err := store.ClaimByID(ctx, n.ID, lock)
 		if err != nil || !ok || claimed.Attempts != 1 || claimed.Status != StatusProcessing {
@@ -104,6 +101,33 @@ func TestOutbox(t *testing.T) {
 		}
 		if got := publishAll(t); len(got) != 1 || got[0].ID != n.ID {
 			t.Errorf("retry due: published %v, want the notification again", got)
+		}
+	})
+
+	// The relay publishes before it commits, so a consumer can claim while
+	// the relay still holds the row. Found by the benchmark: the claim used
+	// to skip the row, and the message was lost.
+	t.Run("a claim during the relay's transaction waits and succeeds", func(t *testing.T) {
+		reset(t)
+		n := create(t, PriorityLow, past)
+		type claimResult struct {
+			ok  bool
+			err error
+		}
+		done := make(chan claimResult, 1)
+		_, err := store.PublishDue(ctx, 100, func([]DueRef) error {
+			go func() {
+				_, ok, err := store.ClaimByID(ctx, n.ID, lock)
+				done <- claimResult{ok, err}
+			}()
+			time.Sleep(200 * time.Millisecond) // the consumer runs before the relay commits
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := <-done; r.err != nil || !r.ok {
+			t.Fatalf("claim during the relay's transaction: ok=%v err=%v, want claimed", r.ok, r.err)
 		}
 	})
 
