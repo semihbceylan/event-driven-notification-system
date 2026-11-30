@@ -28,3 +28,17 @@ func TestParsePriorityWeights(t *testing.T) {
 		}
 	}
 }
+
+func TestListenNotify(t *testing.T) {
+	for in, want := range map[string]bool{"": true, "true": true, "false": false, "0": false} {
+		t.Setenv("LISTEN_NOTIFY", in)
+		cfg, err := Load()
+		if err != nil || cfg.ListenNotify != want {
+			t.Errorf("LISTEN_NOTIFY=%q: got %v, %v; want %v", in, cfg.ListenNotify, err, want)
+		}
+	}
+	t.Setenv("LISTEN_NOTIFY", "sometimes")
+	if _, err := Load(); err == nil {
+		t.Error("LISTEN_NOTIFY=sometimes was accepted")
+	}
+}

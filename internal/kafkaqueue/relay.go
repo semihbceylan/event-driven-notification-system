@@ -27,15 +27,16 @@ type Relay struct {
 	producer Producer
 	batch    int
 	interval time.Duration
+	wake     chan struct{}
 	logger   *slog.Logger
 }
 
 func NewRelay(o Outbox, p Producer, batch int, interval time.Duration, logger *slog.Logger) *Relay {
-	return &Relay{outbox: o, producer: p, batch: max(1, batch), interval: interval, logger: logger}
+	return &Relay{outbox: o, producer: p, batch: max(1, batch), interval: interval, wake: make(chan struct{}, 1), logger: logger}
 }
 
 // Run publishes until ctx is cancelled. A full batch means more may be due,
-// so it goes again at once; otherwise it waits interval.
+// so it goes again at once; otherwise it waits interval, or until Wake.
 func (r *Relay) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		n, err := r.PublishOnce(ctx)
@@ -46,8 +47,28 @@ func (r *Relay) Run(ctx context.Context) {
 				sleep(ctx, time.Second)
 			}
 		case n < r.batch:
-			sleep(ctx, r.interval)
+			r.idle(ctx)
 		}
+	}
+}
+
+// Wake ends the relay's idle wait early, when Postgres announces that a
+// notification became due. Wakes that arrive while it is publishing fold
+// into one.
+func (r *Relay) Wake() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Relay) idle(ctx context.Context) {
+	t := time.NewTimer(r.interval)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	case <-r.wake:
 	}
 }
 

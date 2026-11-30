@@ -33,5 +33,5 @@ lint:          ## Needs golangci-lint v2 installed; CI runs it on every push
 fmt:
 	gofmt -w .
 
-bench:         ## Benchmark the Postgres and Kafka queues (needs Docker; ~5 min)
+bench:         ## Benchmark the Postgres and Kafka queues (needs Docker; ~10 min)
 	./scripts/bench.sh

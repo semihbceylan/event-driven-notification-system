@@ -54,6 +54,9 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       RATE_LIMIT_PER_SECOND: ${RATE_LIMIT_PER_SECOND:-100}
       POLL_INTERVAL: ${POLL_INTERVAL:-200ms}
+      # Wake on Postgres NOTIFY when a notification becomes due; polling
+      # stays as the fallback.
+      LISTEN_NOTIFY: ${LISTEN_NOTIFY:-true}
       # Shares of high,normal,low on a busy channel; 100,0,0 is strict priority.
       PRIORITY_WEIGHTS: ${PRIORITY_WEIGHTS:-70,20,10}
       MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}

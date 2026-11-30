@@ -92,6 +92,7 @@ func run(logger *slog.Logger) error {
 	store := notification.NewStore(pool)
 	var queue worker.Queue = store
 	var kq *kafkaqueue.Queue
+	var relay *kafkaqueue.Relay
 	if cfg.QueueBackend == "kafka" {
 		kq, err = kafkaqueue.New(ctx, kafkaqueue.Config{
 			Brokers:    cfg.KafkaBrokers,
@@ -108,7 +109,8 @@ func run(logger *slog.Logger) error {
 			kq.Close(closeCtx)
 		}()
 		queue = kq
-		go kafkaqueue.NewRelay(store, kq.Producer(), cfg.RelayBatchSize, cfg.RelayInterval, logger).Run(ctx)
+		relay = kafkaqueue.NewRelay(store, kq.Producer(), cfg.RelayBatchSize, cfg.RelayInterval, logger)
+		go relay.Run(ctx)
 	}
 
 	w := worker.New(
@@ -133,6 +135,16 @@ func run(logger *slog.Logger) error {
 		metrics.NewWorker(reg),
 		logger,
 	)
+
+	// Wake on NOTIFY instead of waiting for the next poll. With Kafka, the
+	// relay is what waits on the database, so it is the one woken.
+	if cfg.ListenNotify {
+		wake := w.Wake
+		if relay != nil {
+			wake = func(notification.Channel) { relay.Wake() }
+		}
+		go notification.Listen(ctx, pool.Config().ConnConfig, wake, logger)
+	}
 
 	w.SetEventPublisher(events.NewPublisher(rdb, logger))
 	providers.OnChange(func(_, _ string) { w.ResetBreakers() })
@@ -169,6 +181,7 @@ func run(logger *slog.Logger) error {
 		"max_in_flight_per_channel", cfg.MaxInFlightPerChannel,
 		"priority_weights", cfg.PriorityWeights,
 		"queue_backend", cfg.QueueBackend,
+		"listen_notify", cfg.ListenNotify,
 		"rate_limit_per_second", cfg.RateLimitPerSecond,
 		"provider", providers.ActiveName(),
 		"http_addr", cfg.WorkerHTTPAddr,

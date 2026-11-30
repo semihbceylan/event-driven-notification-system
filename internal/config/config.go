@@ -36,7 +36,10 @@ type Config struct {
 	// notification is marked failed.
 	MaxAttempts int
 
-	PollInterval   time.Duration
+	PollInterval time.Duration
+	// ListenNotify makes the worker LISTEN for notifications becoming due,
+	// so it starts on them at once instead of at its next poll.
+	ListenNotify   bool
 	LockTimeout    time.Duration
 	RetryBaseDelay time.Duration
 	RetryMaxDelay  time.Duration
@@ -81,6 +84,12 @@ func Load() (Config, error) {
 			cfg.AllowedOrigins = append(cfg.AllowedOrigins, o)
 		}
 	}
+
+	listen, perr := strconv.ParseBool(getEnv("LISTEN_NOTIFY", "true"))
+	if perr != nil {
+		return Config{}, fmt.Errorf("config: LISTEN_NOTIFY must be true or false, got %q", os.Getenv("LISTEN_NOTIFY"))
+	}
+	cfg.ListenNotify = listen
 
 	cfg.QueueBackend = getEnv("QUEUE_BACKEND", "postgres")
 	if cfg.QueueBackend != "postgres" && cfg.QueueBackend != "kafka" {
