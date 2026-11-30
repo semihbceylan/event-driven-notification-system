@@ -25,6 +25,9 @@ func (*endlessQueue) Claim(_ context.Context, ch notification.Channel, _ time.Du
 		Status: notification.StatusProcessing, Attempts: 1, MaxAttempts: 5,
 	}, true, nil
 }
+func (q *endlessQueue) ClaimPriority(ctx context.Context, ch notification.Channel, _ notification.Priority, lock time.Duration) (notification.Notification, bool, error) {
+	return q.Claim(ctx, ch, lock)
+}
 func (q *endlessQueue) MarkSent(context.Context, notification.Notification, string, notification.Attempt) error {
 	q.sent.Add(1)
 	return nil

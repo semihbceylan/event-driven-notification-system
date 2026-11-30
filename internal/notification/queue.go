@@ -24,17 +24,19 @@ type Attempt struct {
 	Duration   time.Duration
 }
 
-// claimSQL picks the next due notification for a channel and marks it as
-// processing in one statement.
+// claimSQL picks the next due notification for a channel, optionally of one
+// priority only, and marks it as processing in one statement.
 //
 //   - FOR UPDATE SKIP LOCKED: if another worker is claiming a row right now,
 //     skip it and take the next one instead of waiting. This is what lets
 //     many workers share one table as a queue.
 //   - ORDER BY priority, next_attempt_at: high priority first, then oldest.
-//     It matches notifications_claim_idx, so this is an index scan.
+//     It matches notifications_claim_idx (channel, priority,
+//     next_attempt_at), so both variants are index scans.
 //   - attempts is incremented here, and the new value acts as a fencing
 //     token: results are only recorded if attempts still matches (see finish).
-const claimSQL = `
+func claimSQL(filter string) string {
+	return `
 UPDATE notifications
 SET status = 'processing',
     attempts = attempts + 1,
@@ -42,17 +44,33 @@ SET status = 'processing',
     updated_at = now()
 WHERE id = (
     SELECT id FROM notifications
-    WHERE status = 'pending' AND channel = $1 AND next_attempt_at <= now()
+    WHERE status = 'pending' AND channel = $1 AND next_attempt_at <= now()` + filter + `
     ORDER BY priority, next_attempt_at
     LIMIT 1
     FOR UPDATE SKIP LOCKED
 )
 RETURNING ` + columns
+}
 
-// Claim takes the next due notification on a channel. ok is false when the
-// queue has nothing due.
+var (
+	claimAnySQL      = claimSQL("")
+	claimPrioritySQL = claimSQL(" AND priority = $3")
+)
+
+// Claim takes the next due notification on a channel, highest priority
+// first. ok is false when the queue has nothing due.
 func (s *Store) Claim(ctx context.Context, ch Channel, lockFor time.Duration) (n Notification, ok bool, err error) {
-	n, err = scanNotification(s.pool.QueryRow(ctx, claimSQL, string(ch), lockFor.Seconds()))
+	return s.claim(ctx, claimAnySQL, string(ch), lockFor.Seconds())
+}
+
+// ClaimPriority takes the next due notification of one priority on a
+// channel. ok is false when that priority has nothing due.
+func (s *Store) ClaimPriority(ctx context.Context, ch Channel, p Priority, lockFor time.Duration) (n Notification, ok bool, err error) {
+	return s.claim(ctx, claimPrioritySQL, string(ch), lockFor.Seconds(), p.Rank())
+}
+
+func (s *Store) claim(ctx context.Context, sql string, args ...any) (Notification, bool, error) {
+	n, err := scanNotification(s.pool.QueryRow(ctx, sql, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Notification{}, false, nil
 	}

@@ -29,6 +29,9 @@ type Config struct {
 	// MaxInFlightPerChannel caps how many sends one channel may have in
 	// progress at once inside one worker process.
 	MaxInFlightPerChannel int
+	// PriorityWeights are the shares of high, normal and low priority on a
+	// busy channel, e.g. 70,20,10. 100,0,0 is strict priority.
+	PriorityWeights [3]int
 	// MaxAttempts is how many times delivery is tried before a
 	// notification is marked failed.
 	MaxAttempts int
@@ -86,6 +89,9 @@ func Load() (Config, error) {
 	if cfg.MaxInFlightPerChannel, err = getInt("MAX_IN_FLIGHT_PER_CHANNEL", 200); err != nil {
 		return Config{}, err
 	}
+	if cfg.PriorityWeights, err = ParsePriorityWeights(getEnv("PRIORITY_WEIGHTS", "70,20,10")); err != nil {
+		return Config{}, err
+	}
 	if cfg.MaxAttempts, err = getInt("MAX_ATTEMPTS", 5); err != nil {
 		return Config{}, err
 	}
@@ -130,6 +136,28 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// ParsePriorityWeights parses "high,normal,low" shares such as "70,20,10".
+// High must have a share, or a steady stream of normal and low messages
+// could starve it; 0 for normal or low gives them no guaranteed share.
+func ParsePriorityWeights(s string) ([3]int, error) {
+	var w [3]int
+	parts := strings.Split(s, ",")
+	if len(parts) != 3 {
+		return w, fmt.Errorf("config: PRIORITY_WEIGHTS must be three numbers, high,normal,low (e.g. 70,20,10), got %q", s)
+	}
+	for i, p := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil || n < 0 {
+			return w, fmt.Errorf("config: PRIORITY_WEIGHTS must be non-negative integers, got %q", s)
+		}
+		w[i] = n
+	}
+	if w[0] == 0 {
+		return w, fmt.Errorf("config: PRIORITY_WEIGHTS must give high priority a share above 0, got %q", s)
+	}
+	return w, nil
 }
 
 func getInt(key string, fallback int) (int, error) {

@@ -52,7 +52,7 @@ async function send() {
 }
 
 // Sends a batch on the selected channel with mixed priorities, to show
-// priority ordering, rate limiting and the live feed.
+// the priority shares, rate limiting and the live feed.
 async function burst(count: number) {
   busy.value = true;
   message.value = null;
